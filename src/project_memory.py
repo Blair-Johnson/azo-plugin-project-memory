@@ -1382,12 +1382,15 @@ class ProjectSessionBuffers:
 
         if isinstance(event, IoCompleted):
             self._handle_completed(event, rt)
+            _invalidate_special_cache(state, PROJECT_SESSIONS_BUFFER_ID, prefix="ses_")
             return
         if isinstance(event, IoFailed):
             self._handle_failed(event, rt)
+            _invalidate_special_cache(state, PROJECT_SESSIONS_BUFFER_ID, prefix="ses_")
             return
         if isinstance(event, IoInterrupted):
             self._handle_interrupted(event, rt)
+            _invalidate_special_cache(state, PROJECT_SESSIONS_BUFFER_ID, prefix="ses_")
             return
 
         is_restore = isinstance(event, SessionRestored)
@@ -1401,15 +1404,18 @@ class ProjectSessionBuffers:
                 req.update(pending=False, op_id=None, retry_at=0.0)
 
         self.bind_state(state)
-        project_name, project_dir, current_session_id = _history_runtime_context(state)
-        if project_dir is not None:
-            _request_inventory_io(
-                state,
-                project_name,
-                project_dir,
-                current_session_id,
-                hold_readiness="project_memory" if is_restore else None,
-            )
+        # Load lazily on demand: never eagerly scan project history or hold
+        # startup readiness during SessionReady/SessionRestored/RenderRequested.
+        if isinstance(event, RunToolCall) and _tool_call_targets_history(event):
+            project_name, project_dir, current_session_id = _history_runtime_context(state)
+            if project_dir is not None:
+                _request_inventory_io(
+                    state,
+                    project_name,
+                    project_dir,
+                    current_session_id,
+                    hold_readiness=None,
+                )
 
     def _handle_completed(self, event: IoCompleted, rt: ProjectMemoryRuntime) -> None:
         cat_key = rt.pending_catalog_ops.pop(event.op_id, None)
@@ -1588,6 +1594,107 @@ def _row_health(row: LiveSessionInfo, *, now: float) -> tuple[str, bool, bool]:
     return ("alive" if pstate == "alive" and age <= _LIVE_HEALTH_FRESHNESS_S else "unknown"), False, False
 
 
+def _invalidate_special_cache(state: State, *exact_ids: str, prefix: str = "") -> None:
+    manager = getattr(state, "buffer_manager", None)
+    cache = getattr(manager, "_special_cache", None)
+    if not isinstance(cache, dict):
+        return
+    for bid in exact_ids:
+        cache.pop(bid, None)
+    if prefix:
+        for bid in [k for k in cache if isinstance(k, str) and k.startswith(prefix)]:
+            cache.pop(bid, None)
+
+
+def _tool_call_buffer_refs(event: RunToolCall) -> list[str]:
+    tc = getattr(event, "tool_call", None)
+    args = (
+        getattr(tc, "parsed_args", None)
+        if tc is not None
+        else getattr(event, "args", None)
+    )
+    if not isinstance(args, Mapping):
+        return []
+    refs: list[str] = []
+    for key in ("buffer", "buffer_id"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            refs.append(val.strip().lower())
+    for key in ("buffers", "input_buffers", "from_buffers"):
+        val = args.get(key)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    refs.append(item.strip().lower())
+    return refs
+
+
+def _tool_call_targets_history(event: RunToolCall) -> bool:
+    for ref in _tool_call_buffer_refs(event):
+        if ref == PROJECT_SESSIONS_BUFFER_ID or ref.startswith("ses_"):
+            return True
+    return False
+
+
+def _tool_call_targets_live_sessions(event: RunToolCall) -> bool:
+    return any(ref == "live_sessions" for ref in _tool_call_buffer_refs(event))
+
+
+def _request_live_discovery_io(
+    state: State,
+    rt: ProjectMemoryRuntime,
+    throttle_ts: float,
+    *,
+    clock: Callable[[], float] | None = None,
+    max_in_flight: int = 8,
+    io_tag: str = "project_memory_live_sessions",
+    hold_readiness: str | bool | None = None,
+) -> None:
+    ctx = session_context(state)
+    smeta = session_state(state)
+    project = str(ctx.project_name or smeta.project_name or "(unknown)")
+    root, _ = _live_store_root(state)
+    if root is None:
+        return
+    key = (project, os.fspath(root))
+    snapshot = rt.live_snapshots.setdefault(key, _new_live_snapshot())
+    io = getattr(state, "io", None)
+    if io is None or not callable(getattr(io, "submit", None)):
+        snapshot.update(
+            status="unsupported",
+            error="runtime session discovery IO is unavailable",
+        )
+        return
+    is_active = getattr(io, "is_active", None)
+    if callable(is_active):
+        for op_id, op_key in list(rt.live_pending_ops.items()):
+            if not is_active(op_id):
+                rt.live_pending_ops.pop(op_id, None)
+                snap = rt.live_snapshots.get(op_key)
+                if snap is not None and snap.get("op_id") == op_id:
+                    snap.update(pending=False, op_id=None)
+    if snapshot["pending"] or (
+        snapshot["retry_at"] is not None and throttle_ts < snapshot["retry_at"]
+    ):
+        return
+    if len(rt.live_pending_ops) >= max_in_flight:
+        snapshot.update(status="busy", error="bounded discovery request limit reached")
+        return
+    op_id = io.submit(
+        DiscoverSessions(
+            store_root=os.fspath(root),
+            local_state_root=_local_state_root(state),
+            include_stale=True,
+            probe_local_processes=False,
+        ),
+        tag=io_tag,
+        hold_readiness=hold_readiness,
+    )
+    rt.live_pending_ops[op_id] = key
+    now_fn = rt.live_clock if clock is None else clock
+    snapshot.update(pending=True, op_id=op_id, attempt_at=now_fn())
+
+
 def _render_live_sessions_buffer(
     state: State,
     *,
@@ -1619,7 +1726,34 @@ def _render_live_sessions_buffer(
             path="project-memory://live-sessions",
             text="\n".join(lines) + "\n",
         )
-    snapshot = rt.live_snapshots.get((project, os.fspath(root))) or _new_live_snapshot()
+    snapshot = rt.live_snapshots.get((project, os.fspath(root)))
+    io = getattr(state, "io", None)
+    is_active = getattr(io, "is_active", None)
+    stale_pending = bool(
+        snapshot is not None
+        and snapshot.get("pending")
+        and callable(is_active)
+        and snapshot.get("op_id") is not None
+        and not is_active(snapshot.get("op_id"))
+    )
+    if (
+        snapshot is None
+        or snapshot.get("attempt_at") is None
+        or stale_pending
+        or (snapshot.get("status") == "pending" and not snapshot.get("pending"))
+    ):
+        _request_live_discovery_io(state, rt, now)
+        snapshot = rt.live_snapshots.get((project, os.fspath(root))) or _new_live_snapshot()
+    elif (
+        not snapshot.get("pending")
+        and (
+            snapshot.get("retry_at") is None
+            or now >= float(snapshot.get("retry_at") or 0.0)
+        )
+        and now >= float(snapshot.get("attempt_at") or 0.0) + ProjectLiveSessionBuffer.REFRESH_S
+    ):
+        _request_live_discovery_io(state, rt, now)
+        snapshot = rt.live_snapshots.get((project, os.fspath(root))) or _new_live_snapshot()
     status = snapshot["status"]
     has_snapshot = snapshot["snapshot_at"] is not None
     lines.append(f"Coordination Store: {root}")
@@ -1652,9 +1786,14 @@ def _render_live_sessions_buffer(
         ]
     )
     if not has_snapshot:
+        view_path = (
+            "project-memory://live-sessions/pending"
+            if (snapshot["pending"] or status == "pending")
+            else "project-memory://live-sessions"
+        )
         return ReadonlyBufferView(
             id=ProjectLiveSessionBuffer.BUFFER_ID,
-            path="project-memory://live-sessions",
+            path=view_path,
             text="\n".join(lines) + "\n",
         )
     active = []
@@ -1804,25 +1943,31 @@ class ProjectLiveSessionBuffer:
         rt.live_row_limit = self.ROW_LIMIT
         if isinstance(event, IoCompleted):
             self._handle_completed(event, rt)
+            _invalidate_special_cache(state, self.BUFFER_ID)
             return
         if isinstance(event, IoFailed):
             self._handle_failed(event, rt)
+            _invalidate_special_cache(state, self.BUFFER_ID)
             return
         if isinstance(event, IoInterrupted):
             self._handle_interrupted(event, rt)
+            _invalidate_special_cache(state, self.BUFFER_ID)
             return
         is_restore = isinstance(event, SessionRestored)
         if is_restore:
             rt.live_pending_ops.clear()
             for snap in rt.live_snapshots.values():
-                snap.update(pending=False, op_id=None, retry_at=None)
+                snap.update(pending=False, op_id=None, retry_at=None, attempt_at=None)
         self.bind_state(state)
-        self._maybe_request_discovery(
-            state,
-            rt,
-            self._throttle_ts(event),
-            hold_readiness="project_memory" if is_restore else None,
-        )
+        # Load lazily on demand: never eagerly scan live coordination records
+        # or hold startup readiness during SessionReady/SessionRestored.
+        if isinstance(event, RunToolCall) and _tool_call_targets_live_sessions(event):
+            self._maybe_request_discovery(
+                state,
+                rt,
+                self._throttle_ts(event),
+                hold_readiness=None,
+            )
 
     def _maybe_request_discovery(
         self,
@@ -1832,55 +1977,22 @@ class ProjectLiveSessionBuffer:
         *,
         hold_readiness: str | bool | None = None,
     ) -> None:
-        ctx = session_context(state)
-        smeta = session_state(state)
-        project = str(ctx.project_name or smeta.project_name or "(unknown)")
-        root, _ = _live_store_root(state)
-        if root is None:
-            return
-        key = (project, os.fspath(root))
-        snapshot = rt.live_snapshots.setdefault(key, _new_live_snapshot())
-        io = getattr(state, "io", None)
-        if io is None or not callable(getattr(io, "submit", None)):
-            snapshot.update(
-                status="unsupported",
-                error="runtime session discovery IO is unavailable",
-            )
-            return
-        is_active = getattr(io, "is_active", None)
-        if callable(is_active):
-            for op_id, op_key in list(rt.live_pending_ops.items()):
-                if not is_active(op_id):
-                    rt.live_pending_ops.pop(op_id, None)
-                    snap = rt.live_snapshots.get(op_key)
-                    if snap is not None and snap.get("op_id") == op_id:
-                        snap.update(pending=False, op_id=None)
-        if snapshot["pending"] or (
-            snapshot["retry_at"] is not None and throttle_ts < snapshot["retry_at"]
-        ):
-            return
-        if len(rt.live_pending_ops) >= self.MAX_IN_FLIGHT:
-            snapshot.update(status="busy", error="bounded discovery request limit reached")
-            return
-        op_id = io.submit(
-            DiscoverSessions(
-                store_root=os.fspath(root),
-                local_state_root=_local_state_root(state),
-                include_stale=True,
-                probe_local_processes=False,
-            ),
-            tag=self.IO_TAG,
+        _request_live_discovery_io(
+            state,
+            rt,
+            throttle_ts,
+            clock=self.clock,
+            max_in_flight=self.MAX_IN_FLIGHT,
+            io_tag=self.IO_TAG,
             hold_readiness=hold_readiness,
         )
-        rt.live_pending_ops[op_id] = key
-        snapshot.update(pending=True, op_id=op_id, attempt_at=self.clock())
 
     def _handle_completed(self, event: IoCompleted, rt: ProjectMemoryRuntime) -> None:
         key = rt.live_pending_ops.pop(event.op_id, None)
         if key is None:
             return
         snapshot = rt.live_snapshots.setdefault(key, _new_live_snapshot())
-        retry_at = self._throttle_ts(event) + self.REFRESH_S
+        retry_at = float(self.clock()) + self.REFRESH_S
         result = event.value
         if not isinstance(result, DiscoverSessionsResult):
             snapshot.update(
@@ -1935,7 +2047,7 @@ class ProjectLiveSessionBuffer:
             error=error,
             pending=False,
             op_id=None,
-            retry_at=self._throttle_ts(event) + self.REFRESH_S,
+            retry_at=float(self.clock()) + self.REFRESH_S,
         )
 
     def _handle_interrupted(self, event: IoInterrupted, rt: ProjectMemoryRuntime) -> None:
@@ -1944,7 +2056,7 @@ class ProjectLiveSessionBuffer:
             return
         snapshot = rt.live_snapshots.get(key)
         if snapshot is not None:
-            snapshot.update(pending=False, op_id=None, retry_at=None)
+            snapshot.update(pending=False, op_id=None, retry_at=None, attempt_at=None)
 
     def render(self, state: State) -> ReadonlyBufferView:
         rt = _runtime(state)

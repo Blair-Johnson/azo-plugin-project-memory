@@ -84,11 +84,14 @@ class HistorySpy:
 
 
 def dispatch_via_driver(component, observer, event, driver, *, ts=None):
-    """Step ``event``, execute submitted ``DiscoverSessions`` on ``driver``, feed result back."""
+    """Step ``event``, trigger lazy live_sessions view, execute ``DiscoverSessions``, feed back."""
     if ts is not None:
         event.ts = ts
     component.handle(event, observer, lambda _ev: None)
     effects = observer.io.take_outbox()
+    if not effects:
+        component.render(observer)
+        effects = observer.io.take_outbox()
     for effect in effects:
         assert isinstance(effect, SubmitOp)
         assert isinstance(effect.request, DiscoverSessions)
@@ -120,6 +123,9 @@ def opened(tmp_path, rows=(), *, history=None, now_val=100.0):
         event = ev if ev is not None else RenderRequested(ts=now[0])
         component.handle(event, observer, lambda _e: None)
         effects = observer.io.take_outbox()
+        if not effects:
+            component.render(observer)
+            effects = observer.io.take_outbox()
         for eff in effects:
             assert isinstance(eff, SubmitOp)
             assert isinstance(eff.request, DiscoverSessions)
@@ -254,6 +260,7 @@ def test_missing_context_absent_empty_unavailable_and_unsupported_are_distinct(t
     ctx.project_dir = ""
     ctx.store_root = str(tmp_path / "gone")
     component.handle(RenderRequested(ts=100.0), observer, lambda _ev: None)
+    component.render(observer)
     eff = observer.io.take_outbox()[0]
     observer.io.complete(eff.op_id)
     component.handle(
@@ -356,8 +363,11 @@ def test_in_flight_discovery_is_nonblocking_deduplicated_and_uses_state_io(tmp_p
     assert not hasattr(component, "_work")
     observer = state(root)
 
-    # First event submits exactly one DiscoverSessions op through state.io.
+    # SessionReady binds the special buffer without eager IO; reading live_sessions
+    # lazily submits exactly one DiscoverSessions op through state.io.
     component.handle(SessionReady(ts=100.0), observer, lambda _ev: None)
+    assert observer.io.take_outbox() == []
+    component.render(observer)
     effects = observer.io.take_outbox()
     assert len(effects) == 1
     eff = effects[0]
@@ -390,12 +400,17 @@ def test_in_flight_discovery_is_nonblocking_deduplicated_and_uses_state_io(tmp_p
     )
     assert "Registry: ready." in component.render(observer).text
 
-    # External cancellation of a pending op recovers cleanly on the next event.
-    component.handle(TurnSettled(ts=106.0), observer, lambda _ev: None)
+    # External cancellation of a pending op recovers cleanly on the next read.
+    now = [100.0]
+    component.clock = lambda: now[0]
+    pm._runtime(observer).live_clock = component.clock
+    now[0] = 106.0
+    component.render(observer)
     eff2 = observer.io.take_outbox()[0]
     observer.io.cancel(eff2.op_id)
     observer.io.take_outbox()
-    component.handle(RenderRequested(ts=106.1), observer, lambda _ev: None)
+    now[0] = 106.1
+    component.render(observer)
     eff3 = observer.io.take_outbox()
     assert len(eff3) == 1 and eff3[0].op_id != eff2.op_id
 
@@ -474,6 +489,8 @@ def test_in_flight_limit_is_bounded_and_projects_do_not_share_snapshots(tmp_path
     component.handle(IoInterrupted(op_id=first_op, reason="quiesce"), observer, lambda _ev: None)
     assert first_op not in rt.live_pending_ops
     component.handle(SessionRestored(ts=101.0), observer, lambda _ev: None)
+    assert len(rt.live_pending_ops) == 0
+    component.render(observer)
     assert len(rt.live_pending_ops) == 1
 
 
@@ -545,6 +562,21 @@ def test_simulation_runtime_end_to_end_with_sim_session_driver(tmp_path):
     )
 
     sim.inject(SessionReady())
+    sim.run_until_idle()
+    # Trigger lazy live_sessions read via RunToolCall so SimSessionDriver executes it.
+    from agent_utils.core.events import RunToolCall
+    from agent_utils.core.state import ToolCall
+
+    sim.inject(
+        RunToolCall(
+            tool_call=ToolCall(
+                id="c1",
+                name="view",
+                raw_args='{"buffer": "live_sessions"}',
+                parsed_args={"buffer": "live_sessions"},
+            )
+        )
+    )
     sim.run_until_idle()
     text = session.state.buffer_manager.resolve_for_read(session.state, "live_sessions").text
     assert "Registry: ready." in text

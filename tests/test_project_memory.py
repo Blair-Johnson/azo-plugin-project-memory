@@ -167,7 +167,7 @@ def test_config_template_preserves_detailed_session_guidance(monkeypatch):
         assert removed_tool not in prompt
 
 
-def test_session_restored_holds_readiness_until_hydration_completes(tmp_path):
+def test_session_restored_is_lazy_and_never_blocks_readiness(tmp_path):
     from agent_utils.core.events import IoCompleted, SessionRestored
     from agent_utils.core.io import SubmitOp
     from agent_utils.core.pipeline import PipelineBuilder
@@ -187,15 +187,29 @@ def test_session_restored_holds_readiness_until_hydration_completes(tmp_path):
         "project_store_root": str(project_dir / "coordination"),
     }
 
+    # Restoring a session must register the special buffers without eagerly
+    # scanning project history or live coordination records and without holding readiness.
     effects = session.step(SessionRestored(reason="resume"))
+    assert session.state.readiness.is_ready
+    assert not any(
+        isinstance(e, SubmitOp)
+        and isinstance(e.request, (pm.LoadProjectCatalogRequest, DiscoverSessions))
+        for e in effects
+    )
+
+    # Reading project_sessions / live_sessions lazily submits the background reads
+    # without ever holding startup readiness.
+    mgr = session.state.buffer_manager
+    mgr.resolve_for_read(session.state, pm.PROJECT_SESSIONS_BUFFER_ID)
+    mgr.resolve_for_read(session.state, pm.ProjectLiveSessionBuffer.BUFFER_ID)
+    lazy_effects = session.state.io.take_outbox()
     cat_eff = next(
-        e for e in effects if isinstance(e, SubmitOp) and isinstance(e.request, pm.LoadProjectCatalogRequest)
+        e for e in lazy_effects if isinstance(e, SubmitOp) and isinstance(e.request, pm.LoadProjectCatalogRequest)
     )
     live_eff = next(
-        e for e in effects if isinstance(e, SubmitOp) and isinstance(e.request, DiscoverSessions)
+        e for e in lazy_effects if isinstance(e, SubmitOp) and isinstance(e.request, DiscoverSessions)
     )
-    assert not session.state.readiness.is_ready
-    assert any(k.startswith("project_memory:") for k in session.state.readiness.holds)
+    assert session.state.readiness.is_ready
 
     session.step(
         IoCompleted(
@@ -209,8 +223,6 @@ def test_session_restored_holds_readiness_until_hydration_completes(tmp_path):
             ),
         )
     )
-    assert not session.state.readiness.is_ready
-
     session.step(
         IoCompleted(
             op_id=live_eff.op_id,

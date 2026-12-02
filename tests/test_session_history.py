@@ -117,6 +117,8 @@ def opened(tmp_path, rows=None):
     component = pm.ProjectSessionBuffers(clock=lambda: now[0])
     observer = state(root)
     component.handle(SessionReady(), observer, lambda _ev: None)
+    # Trigger lazy on-demand inventory load by reading project_sessions.
+    component.render_index(observer)
     pump_history_io(component, observer, clock=lambda: now[0])
     assert "Inventory: ready" in component.render_index(observer).text
     return component, observer, root, now
@@ -489,6 +491,7 @@ def test_project_roots_isolate_identical_aliases(tmp_path, monkeypatch):
     catalog(other, [row()])
     session_context(observer).project_dir = str(other)
     component.handle(SessionReady(), observer, lambda _ev: None)
+    component.render_index(observer)
     pump_history_io(component, observer, clock=lambda: now[0])
     assert "Inventory: ready" in component.render_index(observer).text
     second = load_view(component, observer, ALIAS, clock=lambda: now[0])
@@ -536,8 +539,11 @@ def test_real_journal_registration_readonly_and_persistence_restore(tmp_path, fu
             project_name="demo", project_dir=str(root), local_state_root=str(local)
         )
         component = next(c for c in session.pipeline if isinstance(c, pm.ProjectSessionBuffers))
-        effects = session.step(SessionRestored() if document is not None else SessionReady())
+        session.step(SessionRestored() if document is not None else SessionReady())
         assert session.state.buffer_manager.resolve_for_read(session.state, "live_sessions").readonly
+        # Trigger lazy catalog read via project_sessions special buffer.
+        component.render_index(session.state)
+        effects = session.state.io.take_outbox()
         # Run ProjectHistoryDriver on submitted catalog request
         drv = pm.ProjectHistoryDriver()
         inbox: queue.Queue = queue.Queue()
