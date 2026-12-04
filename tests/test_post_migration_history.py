@@ -8,7 +8,6 @@ from agent_utils.core.state import State
 from agent_utils.features.buffers import BufferManager
 from agent_zoo import pipelines
 from agent_zoo.events import SessionReady
-from agent_zoo.features.modes import default_modes, rlm_modes
 from agent_zoo.plugins import loader as plugin_loader
 
 import project_memory as pm
@@ -54,11 +53,11 @@ def test_independent_feature_toggles_match_installed_contract(
         assert (live.history is not None) == sessions_enabled
 
 
-@pytest.mark.parametrize("builder,modes", [
-    (pipelines.build_default_pipeline, default_modes),
-    (pipelines.build_readonly_rlm_pipeline, rlm_modes),
+@pytest.mark.parametrize("builder", [
+    pipelines.build_default_pipeline,
+    pipelines.build_readonly_rlm_pipeline,
 ])
-def test_current_pipeline_builds_history_only_without_memory_tools(builder, modes, monkeypatch):
+def test_current_pipeline_builds_history_only_without_memory_tools(builder, monkeypatch):
     monkeypatch.setattr(pm.ProjectMemorySystemPrompt, "_load_installed_config", lambda: {})
     def install(builder, *, session, config, **kwargs):
         del session
@@ -72,7 +71,7 @@ def test_current_pipeline_builds_history_only_without_memory_tools(builder, mode
             "live_sessions": {"enabled": False},
         }},
         skill_paths=[],
-        mode_defs=modes(), initial_mode="execution", terminal_backend="headless",
+        terminal_backend="headless",
         tmux_tools_enabled=False,
         include_llm_drivers=False,
     )
@@ -82,11 +81,11 @@ def test_current_pipeline_builds_history_only_without_memory_tools(builder, mode
     assert MEMORY_TOOL_NAMES.isdisjoint(getattr(component, "name", None) for component in pipeline)
 
 
-@pytest.mark.parametrize("builder,modes", [
-    (pipelines.build_default_pipeline, default_modes),
-    (pipelines.build_readonly_rlm_pipeline, rlm_modes),
+@pytest.mark.parametrize("builder", [
+    pipelines.build_default_pipeline,
+    pipelines.build_readonly_rlm_pipeline,
 ])
-def test_pipeline_builds_live_registry_only(builder, modes, monkeypatch):
+def test_pipeline_builds_live_registry_only(builder, monkeypatch):
     monkeypatch.setattr(pm.ProjectMemorySystemPrompt, "_load_installed_config", lambda: {})
     def install(builder, *, session, config, **kwargs):
         del session
@@ -97,7 +96,7 @@ def test_pipeline_builds_live_registry_only(builder, modes, monkeypatch):
         session, config={"project_memory": {
             "project_sessions": False, "live_sessions": True,
         }}, skill_paths=[],
-        mode_defs=modes(), initial_mode="execution", terminal_backend="headless",
+        terminal_backend="headless",
         tmux_tools_enabled=False,
         include_llm_drivers=False,
     )

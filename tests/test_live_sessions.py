@@ -20,9 +20,9 @@ from agent_utils.runtime.simulation import SimulationRuntime
 from agent_zoo.durability import session_context, session_state
 from agent_zoo.drivers.sessions import (
     AgentZooSessionDriver,
-    SimSessionDriver,
     live_record_to_info,
 )
+from agent_zoo.testing.sim_sessions import SimSessionDriver, _SimSession
 from agent_zoo.events import (
     DiscoverSessions,
     DiscoverSessionsResult,
@@ -543,7 +543,6 @@ def test_simulation_runtime_end_to_end_with_sim_session_driver(tmp_path):
 
     # Seed one alive instance observed at t=100.0 with a credentialed WS URL.
     sim.now = 100.0
-    from agent_zoo.drivers.sessions.sim import _SimSession
 
     sim_driver.sessions["inst-sim-1"] = _SimSession(
         session_id=FIRST,

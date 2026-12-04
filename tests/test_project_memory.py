@@ -7,7 +7,6 @@ from agent_utils.core.events import RenderRequested
 from agent_utils.core.session import Session
 from agent_utils.core.state import Entry, State
 from agent_zoo import pipelines
-from agent_zoo.features.modes import default_modes, rlm_modes
 from agent_zoo.features.settings import Setting, SettingsContext, SettingsRegistry
 from agent_zoo.plugins import loader as plugin_loader
 from agent_zoo.testing.sans_io_guard import assert_pipeline_sans_io, audit_module_sans_io
@@ -74,13 +73,13 @@ def _install_only_project_memory(builder, *, session, config, **_kwargs):
 
 
 @pytest.mark.parametrize(
-    ("builder", "modes"),
+    "builder",
     [
-        (pipelines.build_default_pipeline, default_modes),
-        (pipelines.build_readonly_rlm_pipeline, rlm_modes),
+        pipelines.build_default_pipeline,
+        pipelines.build_readonly_rlm_pipeline,
     ],
 )
-def test_real_harness_pipelines_build_with_project_memory(builder, modes, monkeypatch, tmp_path):
+def test_real_harness_pipelines_build_with_project_memory(builder, monkeypatch, tmp_path):
     monkeypatch.setenv(pm.CONFIG_PATH_ENV, str(tmp_path / "settings.yaml"))
     monkeypatch.setattr(plugin_loader, "apply_pipeline_plugins", _install_only_project_memory)
     monkeypatch.setattr(pm.ProjectMemorySystemPrompt, "_load_installed_config", lambda: {})
@@ -90,8 +89,6 @@ def test_real_harness_pipelines_build_with_project_memory(builder, modes, monkey
         session,
         config={"project_memory": {"system_prompt": "Consult session history."}},
         skill_paths=[],
-        mode_defs=modes(),
-        initial_mode="execution",
         terminal_backend="headless",
         tmux_tools_enabled=False,
         include_llm_drivers=False,
